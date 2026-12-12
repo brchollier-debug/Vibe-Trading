@@ -1,0 +1,10 @@
+# Local trial outputs; never commit.
+out/
+runs/
+HALT
+*.partial
+receipt.json
+results.json
+timing.json
+__pycache__/
+*.pyc
