@@ -452,9 +452,8 @@ class PaperExecutor:
         qty, symbol, legs = intent["qty"], intent["symbol"], list(getattr(order, "legs", None) or [])
         if len(legs) != 2 or any(
                 getattr(x, "symbol", None) != symbol or _val(x.side) != "sell" or _num(x.qty) != qty
-                or _num(x.filled_qty) != 0 or _val(x.time_in_force) != "gtc"
-                or _val(x.status) not in LEG_LIVE | LEG_WAIT for x in legs):
-            raise self._halt("bracket protection missing, filled, canceled, replaced or different")
+                or _val(x.time_in_force) != "gtc" for x in legs):
+            raise self._halt("bracket protection missing or different")
 
         def match(kind, field, price):
             return [x for x in legs if _val(getattr(x, "type", None)) == kind
@@ -463,10 +462,47 @@ class PaperExecutor:
         if (len(match("limit", "limit_price", intent["take_profit"])) != 1
                 or len(match("stop", "stop_price", intent["stop_loss"])) != 1):
             raise self._halt("bracket protection at different prices")
+        if any(_num(x.filled_qty) != 0 or _val(x.status) not in LEG_LIVE | LEG_WAIT for x in legs):
+            return self._native_close(intent, order, legs)
         held = [p for p in self._client.get_all_positions() if p.symbol == symbol]
         if len(held) != 1 or _val(held[0].side) != "long" or _num(held[0].qty) != qty:
             raise self._halt("position does not match the filled entry")
         return "PROTECTED" if all(_val(x.status) in LEG_LIVE for x in legs) else "PROTECTION_PENDING"
+
+    def _native_close(self, intent, order, legs) -> str:
+        """Narrow case: one exact leg filled natively, sibling ended unfilled, account flat.
+
+        Returns NATIVE_CLOSED (terminal, never PROTECTED), or PROTECTION_PENDING while the
+        unfilled sibling is still pending. Read-only; everything else halts.
+        """
+        qty, parent = intent["qty"], str(getattr(order, "id", None) or "")
+        done = [x for x in legs if _val(x.status) == "filled"]
+        if qty != 1 or len(done) != 1:
+            raise self._halt("bracket leg filled, canceled or replaced outside a native close")
+        leg = done[0]
+        other = legs[1] if legs[0] is leg else legs[0]
+        ids = [str(getattr(x, "id", None) or "") for x in legs]
+        price = _num(leg.filled_avg_price)
+        target = _val(getattr(leg, "type", None)) == "limit"
+        if (not parent or not all(ids) or len({parent, *ids}) != 3
+                or any(str(getattr(x, "parent_order_id", None) or parent) != parent for x in legs)
+                or any(getattr(x, k, None) for x in [order, *legs] for k in ("replaced_by", "replaces"))
+                or _num(leg.filled_qty) != qty or _num(other.filled_qty) != 0
+                or not (price >= intent["take_profit"] if target else price > 0)):
+            raise self._halt("native close evidence differs from the original bracket")
+        if _val(other.status) in LEG_LIVE | LEG_WAIT | {"pending_cancel"}:
+            return "PROTECTION_PENDING"
+        if _val(other.status) not in ("canceled", "expired"):
+            raise self._halt("sibling leg not ended unfilled after a native fill")
+        sdk = self.sdk
+        if str(getattr(self._client.get_account(), "id", "")) != self._account:
+            raise self._halt("broker account does not match the expected paper account")
+        positions = list(self._client.get_all_positions())
+        orders = list(self._client.get_orders(filter=sdk.GetOrdersRequest(
+            status=sdk.QueryOrderStatus.OPEN, limit=MAX_ORDERS_SCAN, nested=False)))
+        if positions or orders:
+            raise self._halt("account not flat or open orders remain after a native close")
+        return "NATIVE_CLOSED"
 
     def _confirm_exit(self, intent) -> str:
         """Independent reads after the sell fill; flat is reported only when confirmed."""
